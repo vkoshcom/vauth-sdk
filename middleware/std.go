@@ -37,7 +37,7 @@ func RequireAuth(val *vauth.Validator) func(http.Handler) http.Handler {
 			token := strings.TrimPrefix(authHeader, "Bearer ")
 			claims, err := val.Validate(r.Context(), token)
 			if err != nil {
-				writeJSONError(w, http.StatusUnauthorized, "invalid_token", err.Error())
+				writeJSONError(w, http.StatusUnauthorized, "invalid_token", "Invalid or expired access token")
 				return
 			}
 

@@ -31,10 +31,16 @@ type jwksResponse struct {
 type Validator struct {
 	cfg Config
 
-	mu        sync.RWMutex
-	keyCache  map[string]ed25519.PublicKey // kid -> public key
-	fetchedAt time.Time
+	mu                 sync.RWMutex
+	keyCache           map[string]ed25519.PublicKey // kid -> public key
+	fetchedAt          time.Time
+	lastRefreshAttempt time.Time
 }
+
+const (
+	maxJWKSBytes          = 64 << 10
+	unknownKidCooldown    = 15 * time.Second
+)
 
 // NewValidator initializes a new token validator.
 func NewValidator(cfg Config) (*Validator, error) {
@@ -72,14 +78,14 @@ func (v *Validator) Validate(ctx context.Context, tokenString string) (*Claims, 
 		return nil, fmt.Errorf("vauth: key resolution failed: %w", err)
 	}
 
-	// 3. Full parse and cryptographic verification
+	// 3. Full parse and cryptographic verification (strict EdDSA + required exp, #232)
 	claims := &Claims{}
 	parsedToken, err := jwt.ParseWithClaims(tokenString, claims, func(t *jwt.Token) (interface{}, error) {
 		if _, ok := t.Method.(*jwt.SigningMethodEd25519); !ok {
 			return nil, fmt.Errorf("vauth: unexpected signing algorithm: %v", t.Header["alg"])
 		}
 		return pubKey, nil
-	})
+	}, jwt.WithValidMethods([]string{"EdDSA"}), jwt.WithExpirationRequired())
 
 	if err != nil || !parsedToken.Valid {
 		return nil, fmt.Errorf("vauth: token verification failed: %w", err)
@@ -127,6 +133,12 @@ func (v *Validator) resolveKey(ctx context.Context, kid string) (ed25519.PublicK
 		return key, nil
 	}
 
+	// Prevent unknown-kid DoS amplification against the JWKS endpoint (#232).
+	if !found && !v.lastRefreshAttempt.IsZero() && time.Since(v.lastRefreshAttempt) < unknownKidCooldown {
+		return nil, fmt.Errorf("key id %q not found in JWKS", kid)
+	}
+	v.lastRefreshAttempt = time.Now()
+
 	if err := v.refreshJWKS(ctx); err != nil {
 		// If refresh fails but we have the key in stale cache, fail open with stale key
 		if found {
@@ -163,13 +175,13 @@ func (v *Validator) refreshJWKS(ctx context.Context) error {
 	}
 
 	var jwks jwksResponse
-	if err := json.NewDecoder(resp.Body).Decode(&jwks); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxJWKSBytes)).Decode(&jwks); err != nil {
 		return fmt.Errorf("failed to parse JWKS JSON: %w", err)
 	}
 
 	newCache := make(map[string]ed25519.PublicKey, len(jwks.Keys))
 	for _, k := range jwks.Keys {
-		if k.Kty != "OKP" || k.Crv != "Ed25519" {
+		if k.Kty != "OKP" || k.Crv != "Ed25519" || k.Kid == "" || k.X == "" {
 			continue
 		}
 		rawPub, err := base64.RawURLEncoding.DecodeString(k.X)
@@ -180,6 +192,9 @@ func (v *Validator) refreshJWKS(ctx context.Context) error {
 			continue
 		}
 		newCache[k.Kid] = ed25519.PublicKey(rawPub)
+	}
+	if len(newCache) == 0 {
+		return errors.New("JWKS response contained no valid Ed25519 keys")
 	}
 
 	v.keyCache = newCache
