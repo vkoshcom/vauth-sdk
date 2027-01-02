@@ -83,7 +83,7 @@ func (c *UserInfoClient) GetUserInfo(ctx context.Context, accessToken string) (*
 	}
 
 	var u UserInfo
-	if err := json.NewDecoder(resp.Body).Decode(&u); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&u); err != nil {
 		return nil, fmt.Errorf("vauth/client: failed to decode userinfo: %w", err)
 	}
 	return &u, nil

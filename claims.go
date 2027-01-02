@@ -79,9 +79,10 @@ func (c *Claims) HasAnyPermission(perms ...string) bool {
 }
 
 // IsExpired checks whether the token has expired relative to current time.
+// Missing exp is treated as expired (fail closed).
 func (c *Claims) IsExpired() bool {
-	if c.ExpiresAt == nil {
-		return false
+	if c == nil || c.ExpiresAt == nil {
+		return true
 	}
 	return c.ExpiresAt.Time.Before(time.Now())
 }

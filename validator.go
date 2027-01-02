@@ -136,13 +136,14 @@ func (v *Validator) resolveKey(ctx context.Context, kid string) (ed25519.PublicK
 	if !found && cachePopulated && !lastUnknown.IsZero() && time.Since(lastUnknown) < unknownKidCooldown {
 		return nil, fmt.Errorf("key id %q not found in JWKS", kid)
 	}
+	isRoutineRefresh := found
 	if !found && cachePopulated {
 		v.mu.Lock()
 		v.lastUnknownKidAttempt = time.Now()
 		v.mu.Unlock()
 	}
 
-	if err := v.refreshJWKS(ctx); err != nil {
+	if err := v.refreshJWKS(ctx, kid, isRoutineRefresh); err != nil {
 		if found {
 			return key, nil
 		}
@@ -160,7 +161,9 @@ func (v *Validator) resolveKey(ctx context.Context, kid string) (ed25519.PublicK
 }
 
 // refreshJWKS fetches the latest keys from the remote JWKS URL.
-func (v *Validator) refreshJWKS(ctx context.Context) error {
+// It only clears lastUnknownKidAttempt on a routine TTL refresh or when the requested
+// unknown kid actually appears in the refreshed JWKS (preserves DoS cooldown).
+func (v *Validator) refreshJWKS(ctx context.Context, requestedKid string, isRoutineRefresh bool) error {
 	// Detach from caller cancellation so one dropped request cannot abort a shared refresh (#407).
 	fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
@@ -207,7 +210,11 @@ func (v *Validator) refreshJWKS(ctx context.Context) error {
 	v.mu.Lock()
 	v.keyCache = newCache
 	v.fetchedAt = time.Now()
-	v.lastUnknownKidAttempt = time.Time{}
+	if isRoutineRefresh {
+		v.lastUnknownKidAttempt = time.Time{}
+	} else if _, ok := newCache[requestedKid]; ok {
+		v.lastUnknownKidAttempt = time.Time{}
+	}
 	v.mu.Unlock()
 	return nil
 }

@@ -54,6 +54,9 @@ func NewFlow(cfg Config) (*Flow, error) {
 
 // AuthorizeURL generates the full redirect URL to initiate the login flow at VAuth.
 func (f *Flow) AuthorizeURL(pkce *PKCE) string {
+	if pkce == nil {
+		return ""
+	}
 	q := url.Values{
 		"response_type":         {"code"},
 		"client_id":             {f.cfg.ClientID},
@@ -159,8 +162,11 @@ func (f *Flow) doTokenRequest(ctx context.Context, form url.Values) (*TokenRespo
 	}
 
 	var tr TokenResponse
-	if err := json.NewDecoder(resp.Body).Decode(&tr); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&tr); err != nil {
 		return nil, fmt.Errorf("oauth: failed to decode token response: %w", err)
+	}
+	if tr.AccessToken == "" {
+		return nil, errors.New("oauth: token response missing access_token")
 	}
 	return &tr, nil
 }

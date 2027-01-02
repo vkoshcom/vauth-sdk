@@ -22,19 +22,30 @@ func writeJSONError(w http.ResponseWriter, status int, code, description string)
 	})
 }
 
+func extractBearerToken(header string) (string, bool) {
+	if len(header) < 7 || !strings.EqualFold(header[:7], "Bearer ") {
+		return "", false
+	}
+	tok := strings.TrimSpace(header[7:])
+	return tok, tok != ""
+}
+
 // RequireAuth validates the Bearer token in the Authorization header.
 // On success, injects *vauth.Claims into request context.
 // On failure, returns HTTP 401 Unauthorized with OAuth2 JSON error format.
 func RequireAuth(val *vauth.Validator) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			authHeader := r.Header.Get("Authorization")
-			if authHeader == "" || !strings.HasPrefix(authHeader, "Bearer ") {
+			if val == nil {
+				writeJSONError(w, http.StatusInternalServerError, "server_error", "Auth validator is not configured")
+				return
+			}
+			token, ok := extractBearerToken(r.Header.Get("Authorization"))
+			if !ok {
 				writeJSONError(w, http.StatusUnauthorized, "unauthorized", "Missing or invalid Authorization header")
 				return
 			}
 
-			token := strings.TrimPrefix(authHeader, "Bearer ")
 			claims, err := val.Validate(r.Context(), token)
 			if err != nil {
 				writeJSONError(w, http.StatusUnauthorized, "invalid_token", "Invalid or expired access token")
@@ -52,12 +63,12 @@ func RequireAuth(val *vauth.Validator) func(http.Handler) http.Handler {
 func OptionalAuth(val *vauth.Validator) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			authHeader := r.Header.Get("Authorization")
-			if strings.HasPrefix(authHeader, "Bearer ") {
-				token := strings.TrimPrefix(authHeader, "Bearer ")
-				if claims, err := val.Validate(r.Context(), token); err == nil {
-					ctx := vauth.ContextWithClaims(r.Context(), claims)
-					r = r.WithContext(ctx)
+			if val != nil {
+				if token, ok := extractBearerToken(r.Header.Get("Authorization")); ok {
+					if claims, err := val.Validate(r.Context(), token); err == nil {
+						ctx := vauth.ContextWithClaims(r.Context(), claims)
+						r = r.WithContext(ctx)
+					}
 				}
 			}
 			next.ServeHTTP(w, r)

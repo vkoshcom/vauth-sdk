@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -45,7 +46,7 @@ func (c *UserInfoClient) CheckDisposableDomain(ctx context.Context, emailOrDomai
 
 	if resp.StatusCode != http.StatusOK {
 		var errResp map[string]string
-		_ = json.NewDecoder(resp.Body).Decode(&errResp)
+		_ = json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&errResp)
 		if msg, ok := errResp["error"]; ok {
 			return nil, fmt.Errorf("vauth/client: check returned error: %s", msg)
 		}
@@ -53,7 +54,7 @@ func (c *UserInfoClient) CheckDisposableDomain(ctx context.Context, emailOrDomai
 	}
 
 	var result DomainCheckResult
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&result); err != nil {
 		return nil, fmt.Errorf("vauth/client: failed to decode check response: %w", err)
 	}
 

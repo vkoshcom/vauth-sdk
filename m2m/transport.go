@@ -51,6 +51,9 @@ type ServiceKeyTransport struct {
 
 // RoundTrip executes an HTTP transaction with the injected service key.
 func (t *ServiceKeyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t == nil {
+		return nil, errors.New("vauth/m2m: ServiceKeyTransport is nil")
+	}
 	clone := req.Clone(req.Context())
 	clone.Header.Set("X-VAuth-Service-Key", t.ServiceKey)
 
