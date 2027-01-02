@@ -61,29 +61,19 @@ func NewClient(cfg Config) (*Client, error) {
 	return &Client{cfg: cfg}, nil
 }
 
-// Token returns a valid access token, refreshing it automatically if expired or about to expire in 60s.
+// Token returns a valid access token, refreshing it automatically before expiry.
+// Does not hold the mutex across network I/O and sends Basic auth only (RFC 6749 §2.3.1, #403).
 func (c *Client) Token(ctx context.Context) (string, error) {
 	c.mu.RLock()
-	// Refresh 60 seconds before token expiry
-	if c.accessToken != "" && time.Now().Add(60*time.Second).Before(c.expiresAt) {
+	if c.accessToken != "" && time.Now().Before(c.expiresAt) {
 		token := c.accessToken
 		c.mu.RUnlock()
 		return token, nil
 	}
 	c.mu.RUnlock()
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	// Double check inside lock
-	if c.accessToken != "" && time.Now().Add(60*time.Second).Before(c.expiresAt) {
-		return c.accessToken, nil
-	}
-
 	form := url.Values{
-		"grant_type":    {"client_credentials"},
-		"client_id":     {c.cfg.ClientID},
-		"client_secret": {c.cfg.ClientSecret},
+		"grant_type": {"client_credentials"},
 	}
 	if len(c.cfg.Scopes) > 0 {
 		form.Set("scope", strings.Join(c.cfg.Scopes, " "))
@@ -108,12 +98,23 @@ func (c *Client) Token(ctx context.Context) (string, error) {
 	}
 
 	var tr tokenResponse
-	if err := json.NewDecoder(resp.Body).Decode(&tr); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&tr); err != nil {
 		return "", fmt.Errorf("m2m: failed to decode token response: %w", err)
 	}
+	if tr.AccessToken == "" || tr.ExpiresIn <= 0 {
+		return "", errors.New("m2m: token response missing access_token or valid expires_in")
+	}
 
+	ttl := time.Duration(tr.ExpiresIn) * time.Second
+	// Refresh 60s early for normal tokens; for short-lived tokens (<=60s), refresh at 80% TTL.
+	margin := 60 * time.Second
+	if ttl <= margin {
+		margin = ttl / 5
+	}
+	c.mu.Lock()
 	c.accessToken = tr.AccessToken
-	c.expiresAt = time.Now().Add(time.Duration(tr.ExpiresIn) * time.Second)
+	c.expiresAt = time.Now().Add(ttl - margin)
+	c.mu.Unlock()
 
-	return c.accessToken, nil
+	return tr.AccessToken, nil
 }

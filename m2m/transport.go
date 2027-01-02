@@ -1,8 +1,10 @@
 package m2m
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
+	"time"
 )
 
 // BearerTransport is an http.RoundTripper that automatically injects a valid M2M token.
@@ -13,6 +15,9 @@ type BearerTransport struct {
 
 // RoundTrip executes a single HTTP transaction with the injected Bearer token.
 func (t *BearerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t == nil || t.Client == nil {
+		return nil, errors.New("vauth/m2m: BearerTransport.Client is nil")
+	}
 	token, err := t.Client.Token(req.Context())
 	if err != nil {
 		return nil, fmt.Errorf("vauth/m2m: failed to acquire token: %w", err)
@@ -28,9 +33,10 @@ func (t *BearerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return base.RoundTrip(clone)
 }
 
-// NewBearerClient wraps a standard http.Client with automatic M2M Bearer authentication.
+// NewBearerClient wraps a standard http.Client with automatic M2M Bearer authentication (30s timeout).
 func NewBearerClient(m2mClient *Client) *http.Client {
 	return &http.Client{
+		Timeout: 30 * time.Second,
 		Transport: &BearerTransport{
 			Client: m2mClient,
 		},
@@ -55,9 +61,10 @@ func (t *ServiceKeyTransport) RoundTrip(req *http.Request) (*http.Response, erro
 	return base.RoundTrip(clone)
 }
 
-// NewServiceKeyClient creates an http.Client that authenticates with an X-VAuth-Service-Key.
+// NewServiceKeyClient creates an http.Client that authenticates with an X-VAuth-Service-Key (30s timeout).
 func NewServiceKeyClient(serviceKey string) *http.Client {
 	return &http.Client{
+		Timeout: 30 * time.Second,
 		Transport: &ServiceKeyTransport{
 			ServiceKey: serviceKey,
 		},
