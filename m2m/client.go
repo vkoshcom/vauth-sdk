@@ -37,13 +37,21 @@ type tokenResponse struct {
 	ExpiresIn   int    `json:"expires_in"`
 }
 
-// Client manages automated M2M access tokens with thread-safe caching and pre-expiry refresh.
+type tokenCall struct {
+	done  chan struct{}
+	token string
+	err   error
+}
+
+// Client manages automated M2M access tokens with thread-safe caching,
+// singleflight coalescing on cold/expired fetches, and pre-expiry refresh.
 type Client struct {
 	cfg Config
 
 	mu          sync.RWMutex
 	accessToken string
 	expiresAt   time.Time
+	inFlight    *tokenCall
 }
 
 // NewClient creates a new M2M token manager.
@@ -62,11 +70,15 @@ func NewClient(cfg Config) (*Client, error) {
 }
 
 // Token returns a valid access token, refreshing it automatically before expiry.
-// Does not hold the mutex across network I/O and sends Basic auth only (RFC 6749 §2.3.1, #403).
+// Concurrent callers hitting an empty or expired cache coalesce onto a single
+// upstream token request (singleflight). Does not hold the mutex across network
+// I/O and sends Basic auth only (RFC 6749 §2.3.1, #403).
 func (c *Client) Token(ctx context.Context) (string, error) {
 	if c == nil {
 		return "", errors.New("m2m: client is nil")
 	}
+
+	// Fast path: cached token is still valid.
 	c.mu.RLock()
 	if c.accessToken != "" && time.Now().Before(c.expiresAt) {
 		token := c.accessToken
@@ -75,6 +87,46 @@ func (c *Client) Token(ctx context.Context) (string, error) {
 	}
 	c.mu.RUnlock()
 
+	// Slow path: acquire write lock to either join an in-flight refresh or start one.
+	c.mu.Lock()
+	if c.accessToken != "" && time.Now().Before(c.expiresAt) {
+		token := c.accessToken
+		c.mu.Unlock()
+		return token, nil
+	}
+	if call := c.inFlight; call != nil {
+		c.mu.Unlock()
+		select {
+		case <-call.done:
+			return call.token, call.err
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	call := &tokenCall{done: make(chan struct{})}
+	c.inFlight = call
+	c.mu.Unlock()
+
+	// Detach cancellation from the initiating caller so one timed-out waiter
+	// does not abort a shared token fetch for other concurrent callers.
+	// The request remains bounded by c.cfg.HTTPClient.Timeout.
+	token, expiresAt, err := c.fetchToken(context.WithoutCancel(ctx))
+
+	c.mu.Lock()
+	if err == nil {
+		c.accessToken = token
+		c.expiresAt = expiresAt
+	}
+	call.token = token
+	call.err = err
+	c.inFlight = nil
+	close(call.done)
+	c.mu.Unlock()
+
+	return token, err
+}
+
+func (c *Client) fetchToken(ctx context.Context) (string, time.Time, error) {
 	form := url.Values{
 		"grant_type": {"client_credentials"},
 	}
@@ -84,28 +136,28 @@ func (c *Client) Token(ctx context.Context) (string, error) {
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.TokenURL, strings.NewReader(form.Encode()))
 	if err != nil {
-		return "", fmt.Errorf("m2m: failed to create request: %w", err)
+		return "", time.Time{}, fmt.Errorf("m2m: failed to create request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.SetBasicAuth(c.cfg.ClientID, c.cfg.ClientSecret)
 
 	resp, err := c.cfg.HTTPClient.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("m2m: token request failed: %w", err)
+		return "", time.Time{}, fmt.Errorf("m2m: token request failed: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return "", fmt.Errorf("m2m: token request returned status %d: %s", resp.StatusCode, string(body))
+		return "", time.Time{}, fmt.Errorf("m2m: token request returned status %d: %s", resp.StatusCode, string(body))
 	}
 
 	var tr tokenResponse
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&tr); err != nil {
-		return "", fmt.Errorf("m2m: failed to decode token response: %w", err)
+		return "", time.Time{}, fmt.Errorf("m2m: failed to decode token response: %w", err)
 	}
 	if tr.AccessToken == "" || tr.ExpiresIn <= 0 {
-		return "", errors.New("m2m: token response missing access_token or valid expires_in")
+		return "", time.Time{}, errors.New("m2m: token response missing access_token or valid expires_in")
 	}
 
 	ttl := time.Duration(tr.ExpiresIn) * time.Second
@@ -114,10 +166,5 @@ func (c *Client) Token(ctx context.Context) (string, error) {
 	if ttl <= margin {
 		margin = ttl / 5
 	}
-	c.mu.Lock()
-	c.accessToken = tr.AccessToken
-	c.expiresAt = time.Now().Add(ttl - margin)
-	c.mu.Unlock()
-
-	return tr.AccessToken, nil
+	return tr.AccessToken, time.Now().Add(ttl - margin), nil
 }
