@@ -64,6 +64,9 @@ func NewClient(cfg Config) (*Client, error) {
 // Token returns a valid access token, refreshing it automatically before expiry.
 // Does not hold the mutex across network I/O and sends Basic auth only (RFC 6749 §2.3.1, #403).
 func (c *Client) Token(ctx context.Context) (string, error) {
+	if c == nil {
+		return "", errors.New("m2m: client is nil")
+	}
 	c.mu.RLock()
 	if c.accessToken != "" && time.Now().Before(c.expiresAt) {
 		token := c.accessToken

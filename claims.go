@@ -30,16 +30,25 @@ type Claims struct {
 
 // UserID returns the subject of the token (the user's UUID or service ID).
 func (c *Claims) UserID() string {
+	if c == nil {
+		return ""
+	}
 	return c.Subject
 }
 
 // IsServicePrincipal returns true if this token belongs to an M2M machine service.
 func (c *Claims) IsServicePrincipal() bool {
+	if c == nil {
+		return false
+	}
 	return strings.HasPrefix(c.Subject, "service:")
 }
 
 // HasRole checks if the claims contain the specified application role.
 func (c *Claims) HasRole(role string) bool {
+	if c == nil {
+		return false
+	}
 	for _, r := range c.Roles {
 		if r == role {
 			return true
@@ -50,6 +59,9 @@ func (c *Claims) HasRole(role string) bool {
 
 // HasAnyRole checks if the claims contain at least one of the specified roles.
 func (c *Claims) HasAnyRole(roles ...string) bool {
+	if c == nil {
+		return false
+	}
 	for _, expected := range roles {
 		if c.HasRole(expected) {
 			return true
@@ -60,6 +72,9 @@ func (c *Claims) HasAnyRole(roles ...string) bool {
 
 // HasPermission checks if the claims contain the specified permission.
 func (c *Claims) HasPermission(permission string) bool {
+	if c == nil {
+		return false
+	}
 	for _, p := range c.Permissions {
 		if p == permission {
 			return true
@@ -70,6 +85,9 @@ func (c *Claims) HasPermission(permission string) bool {
 
 // HasAnyPermission checks if the claims contain at least one of the specified permissions.
 func (c *Claims) HasAnyPermission(perms ...string) bool {
+	if c == nil {
+		return false
+	}
 	for _, expected := range perms {
 		if c.HasPermission(expected) {
 			return true
@@ -94,6 +112,9 @@ func ContextWithClaims(ctx context.Context, claims *Claims) context.Context {
 
 // ClaimsFromContext extracts *Claims from context.Context. Returns nil if not present.
 func ClaimsFromContext(ctx context.Context) *Claims {
+	if ctx == nil {
+		return nil
+	}
 	if c, ok := ctx.Value(ContextKey).(*Claims); ok {
 		return c
 	}
