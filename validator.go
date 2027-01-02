@@ -31,10 +31,11 @@ type jwksResponse struct {
 type Validator struct {
 	cfg Config
 
-	mu                 sync.RWMutex
-	keyCache           map[string]ed25519.PublicKey // kid -> public key
-	fetchedAt          time.Time
-	lastRefreshAttempt time.Time
+	mu                    sync.RWMutex
+	keyCache              map[string]ed25519.PublicKey // kid -> public key
+	fetchedAt             time.Time
+	refreshMu             sync.Mutex // serializes outbound JWKS fetches without blocking RLock reads (#232)
+	lastUnknownKidAttempt time.Time
 }
 
 const (
@@ -124,30 +125,42 @@ func (v *Validator) resolveKey(ctx context.Context, kid string) (ed25519.PublicK
 		return key, nil
 	}
 
-	// Lock for writing and re-check to avoid stampede
-	v.mu.Lock()
-	defer v.mu.Unlock()
+	// Serialize remote JWKS fetches without holding v.mu.Lock() across network I/O (#232).
+	v.refreshMu.Lock()
+	defer v.refreshMu.Unlock()
 
-	// Double check
-	if key, found = v.keyCache[kid]; found && time.Since(v.fetchedAt) <= v.cfg.CacheTTL {
+	v.mu.RLock()
+	key, found = v.keyCache[kid]
+	cachePopulated := len(v.keyCache) > 0
+	stale = time.Since(v.fetchedAt) > v.cfg.CacheTTL
+	lastUnknown := v.lastUnknownKidAttempt
+	v.mu.RUnlock()
+
+	if found && !stale {
 		return key, nil
 	}
 
-	// Prevent unknown-kid DoS amplification against the JWKS endpoint (#232).
-	if !found && !v.lastRefreshAttempt.IsZero() && time.Since(v.lastRefreshAttempt) < unknownKidCooldown {
+	// Prevent unknown-kid DoS amplification against the JWKS endpoint without blocking
+	// cold start or legitimate key rotation right after a routine TTL refresh (#232).
+	if !found && cachePopulated && !lastUnknown.IsZero() && time.Since(lastUnknown) < unknownKidCooldown {
 		return nil, fmt.Errorf("key id %q not found in JWKS", kid)
 	}
-	v.lastRefreshAttempt = time.Now()
+	if !found && cachePopulated {
+		v.mu.Lock()
+		v.lastUnknownKidAttempt = time.Now()
+		v.mu.Unlock()
+	}
 
 	if err := v.refreshJWKS(ctx); err != nil {
-		// If refresh fails but we have the key in stale cache, fail open with stale key
 		if found {
 			return key, nil
 		}
 		return nil, err
 	}
 
+	v.mu.RLock()
 	key, found = v.keyCache[kid]
+	v.mu.RUnlock()
 	if !found {
 		return nil, fmt.Errorf("key id %q not found in JWKS", kid)
 	}
@@ -197,7 +210,9 @@ func (v *Validator) refreshJWKS(ctx context.Context) error {
 		return errors.New("JWKS response contained no valid Ed25519 keys")
 	}
 
+	v.mu.Lock()
 	v.keyCache = newCache
 	v.fetchedAt = time.Now()
+	v.mu.Unlock()
 	return nil
 }

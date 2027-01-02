@@ -110,3 +110,75 @@ func TestValidator_Validate(t *testing.T) {
 		t.Errorf("expected error for audience mismatch, got nil")
 	}
 }
+
+func TestValidator_KeyRotationAfterTTLRefresh(t *testing.T) {
+	pub1, priv1, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub2, priv2, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	useKey2 := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		kid, pub := "k1", pub1
+		if useKey2 {
+			kid, pub = "k2", pub2
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"keys": []map[string]string{
+				{
+					"kty": "OKP",
+					"crv": "Ed25519",
+					"kid": kid,
+					"x":   base64.RawURLEncoding.EncodeToString(pub),
+				},
+			},
+		})
+	}))
+	defer server.Close()
+
+	sign := func(kid string, priv ed25519.PrivateKey) string {
+		tok := jwt.NewWithClaims(jwt.SigningMethodEdDSA, vauth.Claims{
+			RegisteredClaims: jwt.RegisteredClaims{
+				Subject:   "u1",
+				Issuer:    server.URL,
+				Audience:  jwt.ClaimStrings{"app"},
+				ExpiresAt: jwt.NewNumericDate(time.Now().Add(5 * time.Minute)),
+				IssuedAt:  jwt.NewNumericDate(time.Now()),
+			},
+		})
+		tok.Header["kid"] = kid
+		s, err := tok.SignedString(priv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+
+	v, err := vauth.NewValidator(vauth.Config{
+		BaseURL:  server.URL,
+		Audience: "app",
+		CacheTTL: 20 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := v.Validate(context.Background(), sign("k1", priv1)); err != nil {
+		t.Fatalf("initial k1 validation failed: %v", err)
+	}
+	time.Sleep(30 * time.Millisecond)
+	// Routine TTL refresh still sees k1
+	if _, err := v.Validate(context.Background(), sign("k1", priv1)); err != nil {
+		t.Fatalf("TTL refresh k1 validation failed: %v", err)
+	}
+	// Key rotates immediately after routine TTL refresh (#232)
+	useKey2 = true
+	if _, err := v.Validate(context.Background(), sign("k2", priv2)); err != nil {
+		t.Fatalf("expected rotated k2 immediately after TTL refresh to succeed, got %v", err)
+	}
+}
