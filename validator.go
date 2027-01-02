@@ -62,28 +62,19 @@ func (v *Validator) Validate(ctx context.Context, tokenString string) (*Claims, 
 		return nil, errors.New("vauth: token is empty")
 	}
 
-	// 1. Parse unverified first to extract the "kid" from header
-	unverified, _, err := new(jwt.Parser).ParseUnverified(tokenString, &Claims{})
-	if err != nil {
-		return nil, fmt.Errorf("vauth: malformed token: %w", err)
-	}
-
-	kid, ok := unverified.Header["kid"].(string)
-	if !ok || kid == "" {
-		return nil, errors.New("vauth: token header missing 'kid'")
-	}
-
-	// 2. Resolve public key from cache or fetch remote JWKS
-	pubKey, err := v.resolveKey(ctx, kid)
-	if err != nil {
-		return nil, fmt.Errorf("vauth: key resolution failed: %w", err)
-	}
-
-	// 3. Full parse and cryptographic verification (strict EdDSA + required exp, #232)
+	// Single-pass parse and cryptographic verification (strict EdDSA + required exp, #232, #407).
 	claims := &Claims{}
 	parsedToken, err := jwt.ParseWithClaims(tokenString, claims, func(t *jwt.Token) (interface{}, error) {
 		if _, ok := t.Method.(*jwt.SigningMethodEd25519); !ok {
 			return nil, fmt.Errorf("vauth: unexpected signing algorithm: %v", t.Header["alg"])
+		}
+		kid, ok := t.Header["kid"].(string)
+		if !ok || kid == "" {
+			return nil, errors.New("vauth: token header missing 'kid'")
+		}
+		pubKey, err := v.resolveKey(ctx, kid)
+		if err != nil {
+			return nil, fmt.Errorf("vauth: key resolution failed: %w", err)
 		}
 		return pubKey, nil
 	}, jwt.WithValidMethods([]string{"EdDSA"}), jwt.WithExpirationRequired())
@@ -170,7 +161,10 @@ func (v *Validator) resolveKey(ctx context.Context, kid string) (ed25519.PublicK
 
 // refreshJWKS fetches the latest keys from the remote JWKS URL.
 func (v *Validator) refreshJWKS(ctx context.Context) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, v.cfg.JWKSURL, nil)
+	// Detach from caller cancellation so one dropped request cannot abort a shared refresh (#407).
+	fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, v.cfg.JWKSURL, nil)
 	if err != nil {
 		return fmt.Errorf("failed to build JWKS request: %w", err)
 	}
@@ -213,6 +207,7 @@ func (v *Validator) refreshJWKS(ctx context.Context) error {
 	v.mu.Lock()
 	v.keyCache = newCache
 	v.fetchedAt = time.Now()
+	v.lastUnknownKidAttempt = time.Time{}
 	v.mu.Unlock()
 	return nil
 }
