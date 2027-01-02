@@ -1,6 +1,7 @@
 package oauth
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -78,9 +79,6 @@ func (f *Flow) ExchangeCode(ctx context.Context, code, codeVerifier string) (*To
 		"client_id":     {f.cfg.ClientID},
 		"redirect_uri":  {f.cfg.RedirectURI},
 	}
-	if f.cfg.ClientSecret != "" {
-		form.Set("client_secret", f.cfg.ClientSecret)
-	}
 
 	return f.doTokenRequest(ctx, form)
 }
@@ -96,9 +94,6 @@ func (f *Flow) RefreshToken(ctx context.Context, refreshToken string) (*TokenRes
 		"refresh_token": {refreshToken},
 		"client_id":     {f.cfg.ClientID},
 	}
-	if f.cfg.ClientSecret != "" {
-		form.Set("client_secret", f.cfg.ClientSecret)
-	}
 
 	return f.doTokenRequest(ctx, form)
 }
@@ -111,20 +106,22 @@ const (
 	LogoutGlobal LogoutType = "global" // Revokes tokens and destroys global SSO session
 )
 
-// Logout revokes tokens and sessions at VAuth.
+// Logout revokes tokens and sessions at VAuth using JSON matching /oauth2/v1/logout (#233).
 func (f *Flow) Logout(ctx context.Context, refreshToken string, logoutType LogoutType) error {
-	form := url.Values{
-		"refresh_token": {refreshToken},
-		"client_id":     {f.cfg.ClientID},
-		"logout_type":   {string(logoutType)},
-	}
-
-	endpoint := fmt.Sprintf("%s/oauth2/v1/logout", f.cfg.BaseURL)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	payload, err := json.Marshal(map[string]string{
+		"refresh_token": refreshToken,
+		"logout_type":   string(logoutType),
+	})
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	endpoint := fmt.Sprintf("%s/oauth2/v1/logout", f.cfg.BaseURL)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := f.cfg.HTTPClient.Do(req)
 	if err != nil {

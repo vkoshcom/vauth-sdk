@@ -33,8 +33,17 @@ type UserInfo struct {
 
 // UserInfoClient fetches profile and identity data using valid user access tokens.
 type UserInfoClient struct {
-	baseURL    string
-	httpClient *http.Client
+	baseURL     string
+	bearerToken string
+	httpClient  *http.Client
+}
+
+// WithBearerToken returns a copy of UserInfoClient configured to send an
+// Authorization: Bearer header for protected admin endpoints (e.g., CheckDisposableDomain, #233).
+func (c *UserInfoClient) WithBearerToken(token string) *UserInfoClient {
+	cp := *c
+	cp.bearerToken = token
+	return &cp
 }
 
 // NewUserInfoClient creates a new UserInfo API client.

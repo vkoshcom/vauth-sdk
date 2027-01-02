@@ -33,6 +33,9 @@ func (c *UserInfoClient) CheckDisposableDomain(ctx context.Context, emailOrDomai
 	if err != nil {
 		return nil, err
 	}
+	if c.bearerToken != "" {
+		req.Header.Set("Authorization", "Bearer "+c.bearerToken)
+	}
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
